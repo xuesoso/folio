@@ -23,6 +23,13 @@ use crate::terminal::query::query;
 
 const PROBE_DEADLINE: Duration = Duration::from_millis(200);
 
+/// Largest single kitty image (in pixels) herdr will forward to the outer
+/// terminal. herdr decodes each pane image to RGBA and re-sends it base64'd in
+/// one server→client graphics transaction capped at ~30 MiB
+/// (`MAX_GRAPHICS_FRAME_SIZE - MAX_FRAME_SIZE`); a bigger image is silently
+/// skipped, so it just vanishes. 30 MiB ÷ (4 B/px × 4/3) ≈ 5.9 MP; keep a margin.
+const HERDR_MAX_IMAGE_PIXELS: u64 = 5_500_000;
+
 /// kitty graphics support query: transmit-and-query a 1x1 RGB image using a
 /// sentinel id. A kitty-capable terminal replies `ESC _ G i=<id>;OK ESC \`.
 const KITTY_QUERY: &[u8] = b"\x1b_Gi=4294967295,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\";
@@ -43,6 +50,9 @@ pub struct TermCaps {
     /// Terminal background colour from the OSC 11 reply; `None` if it wasn't
     /// asked for or the terminal didn't answer.
     pub bg: Option<[u8; 3]>,
+    /// Largest image (in pixels) the terminal reliably displays, if it imposes a
+    /// limit below anything we'd send — e.g. inside herdr. `None` = no limit.
+    pub max_image_pixels: Option<u64>,
 }
 
 /// Probe the terminal and resolve which backend to use. `choice` lets the user
@@ -82,6 +92,7 @@ pub fn detect_caps(
         passthrough_ok,
         size,
         bg: probe.bg,
+        max_image_pixels: in_herdr().then_some(HERDR_MAX_IMAGE_PIXELS),
     })
 }
 
@@ -163,6 +174,13 @@ fn in_tmux() -> bool {
         return true;
     }
     matches!(std::env::var("TERM_PROGRAM").as_deref(), Ok("tmux"))
+}
+
+/// Inside a herdr pane (herdr emulates the pane and re-emits its images to the
+/// outer terminal, with a per-image size cap — see [`HERDR_MAX_IMAGE_PIXELS`]).
+fn in_herdr() -> bool {
+    std::env::var_os("HERDR_ENV").is_some()
+        || matches!(std::env::var("TERM_PROGRAM").as_deref(), Ok("herdr"))
 }
 
 fn tmux_passthrough_on() -> bool {

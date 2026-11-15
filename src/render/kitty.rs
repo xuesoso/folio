@@ -21,6 +21,9 @@
 //! Panning then sends no pixels — only a tiny placement command — which is the big
 //! win for dense (photographic) images. See `draw_region`. The tmux/placeholder
 //! path can't crop to a pixel rectangle, so it keeps the per-crop `draw` path.
+//! The viewer may also switch between the two mid-session (a zoomed full render
+//! too big for the terminal falls back to per-crop `draw`), so both share the id
+//! pair: each picks the id *not* on screen and frees whichever one was.
 //!
 //! Reference: <https://sw.kovidgoyal.net/kitty/graphics-protocol/>
 
@@ -41,7 +44,7 @@ pub struct KittyProtocol {
     /// under one id *before* the previous id is deleted, so there's no blank gap
     /// (no black flash) while the new image transmits over a slow link.
     ids: [u32; 2],
-    next: usize,
+    /// The id last shown by per-crop `draw` (`None` while in region mode).
     shown: Option<u32>,
     tmux: bool,
     /// Region panning: the full image currently resident in the terminal, which
@@ -65,7 +68,6 @@ impl KittyProtocol {
     pub fn with_ids(ids: [u32; 2], tmux: bool) -> Self {
         Self {
             ids,
-            next: 0,
             shown: None,
             tmux,
             region_img: None,
@@ -78,6 +80,14 @@ impl KittyProtocol {
     pub fn with_bg(mut self, bg: Option<[u8; 3]>) -> Self {
         self.bg = bg;
         self
+    }
+
+    /// The id currently on screen (from either path), and the other one — the
+    /// id the next transmit should use so the old frame stays up meanwhile.
+    fn swap_ids(&self) -> (Option<u32>, u32) {
+        let cur = self.shown.or(self.region_img);
+        let new = if cur == Some(self.ids[0]) { self.ids[1] } else { self.ids[0] };
+        (cur, new)
     }
 
     fn push(&self, seq: &mut Vec<u8>, bytes: &[u8]) {
@@ -202,7 +212,7 @@ impl ImageProtocol for KittyProtocol {
         if enc.payload.is_empty() {
             return Ok(());
         }
-        let id = self.ids[self.next];
+        let (old, id) = self.swap_ids();
         let mut seq = Vec::new();
         // Draw the new image first...
         if self.tmux {
@@ -210,15 +220,15 @@ impl ImageProtocol for KittyProtocol {
         } else {
             self.draw_direct(&mut seq, id, enc, at);
         }
-        // ...then delete the previously shown one, so there's never a blank gap.
-        if let Some(old) = self.shown
-            && old != id
-        {
+        // ...then delete the previously shown one (which may be a region-mode
+        // resident image), so there's never a blank gap.
+        if let Some(old) = old {
             self.emit_delete_id(&mut seq, old);
         }
         out.write_all(&seq)?;
         self.shown = Some(id);
-        self.next ^= 1;
+        self.region_img = None;
+        self.region_pid = 0;
         Ok(())
     }
 
@@ -268,18 +278,15 @@ impl ImageProtocol for KittyProtocol {
             // displaying (`a=t`), place the visible region, then free the previous
             // resident image (after placing, so there's no blank gap).
             Some(enc) if !enc.payload.is_empty() => {
-                let new_id = match self.region_img {
-                    Some(cur) if cur == self.ids[0] => self.ids[1],
-                    _ => self.ids[0],
-                };
+                let (old, new_id) = self.swap_ids();
                 let controls = format!("a=t,f=100,i={new_id},q=2");
                 self.emit_transmit(&mut seq, &controls, &enc.payload);
                 self.emit_place_region(&mut seq, new_id, next_pid, &src, at);
-                if let Some(old) = self.region_img.replace(new_id)
-                    && old != new_id
-                {
+                if let Some(old) = old {
                     self.emit_delete_id(&mut seq, old);
                 }
+                self.region_img = Some(new_id);
+                self.shown = None;
             }
             // Empty payload — nothing to show.
             Some(_) => return Ok(()),
@@ -433,6 +440,38 @@ mod tests {
         assert!(!s2.contains("a=t"), "pan must send no pixels: {s2}");
         assert!(s2.contains("a=p,i="), "pan re-places: {s2}");
         assert!(s2.contains("x=0,y=0,w=4,h=3"), "new region: {s2}");
+    }
+
+    /// The viewer falls back from region panning to per-crop `draw` (and back)
+    /// when a zoomed render is too big for the terminal; each switch must use
+    /// the id not on screen and free the one that was.
+    #[test]
+    fn switching_between_region_and_crop_frees_the_old_image() {
+        let mut proto = KittyProtocol::new(0x706466, false);
+        let enc = proto.encode(&RgbaImage::new(8, 6)).expect("encode");
+        let at = placement(4, 3);
+        let src = SrcRect { x: 0, y: 0, w: 4, h: 3 };
+        let (a, b) = (0x706466, 0x706467);
+
+        let mut out = Vec::new();
+        proto.draw_region(&mut out, Some(&enc), src, &at).expect("region");
+        assert!(String::from_utf8_lossy(&out).contains(&format!("a=t,f=100,i={a},")));
+
+        // Region → crop: transmit under the other id, then delete the resident one.
+        let mut out = Vec::new();
+        proto.draw(&mut out, &enc, &at).expect("crop");
+        let s = String::from_utf8_lossy(&out);
+        let t = s.find(&format!("a=T,f=100,i={b},")).expect("crop uses the free id");
+        let d = s.find(&format!("a=d,d=I,i={a}\x1b")).expect("resident image freed");
+        assert!(t < d, "{s}");
+
+        // Crop → region: again the free id, and the crop's image is freed.
+        let mut out = Vec::new();
+        proto.draw_region(&mut out, Some(&enc), src, &at).expect("region again");
+        let s = String::from_utf8_lossy(&out);
+        let t = s.find(&format!("a=t,f=100,i={a},")).expect("region uses the free id");
+        let d = s.find(&format!("a=d,d=I,i={b}\x1b")).expect("crop image freed");
+        assert!(t < d, "{s}");
     }
 
     #[test]

@@ -579,6 +579,28 @@ impl App {
         matches!(self.caps.backend, Backend::Kitty)
     }
 
+    /// Encoded-window pixel budget: the sharpness setting, further capped by any
+    /// per-image limit the terminal imposes (herdr), so even the per-crop path
+    /// never sends an image the terminal would drop.
+    fn display_cap(&self) -> Option<u64> {
+        match (self.sharpness.max_display_pixels(), self.caps.max_image_pixels) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Whether this view can use region panning: the backend supports it and the
+    /// full render — transmitted whole — fits the terminal's per-image limit.
+    /// Zooming in past that (e.g. ~150%+ in herdr, which silently drops larger
+    /// images) falls back to sending just the visible crop.
+    fn region_ok(&self, plan: &ViewPlan) -> bool {
+        self.proto.supports_region_panning()
+            && self
+                .caps
+                .max_image_pixels
+                .is_none_or(|max| plan.render_w as u64 * plan.render_h as u64 <= max)
+    }
+
     fn plan(&self, page: usize) -> Result<(Viewport, ViewPlan)> {
         let vp = self.viewport();
         let aspect = self.display_aspect(page)?;
@@ -589,7 +611,7 @@ impl App {
             self.cx,
             self.cy,
             self.cell_scaling(),
-            self.sharpness.max_display_pixels(),
+            self.display_cap(),
         );
         Ok((vp, plan))
     }
@@ -735,7 +757,7 @@ impl App {
         self.prefetch.clear();
         // Region panning re-places instantly, so warming encoded crops would be
         // wasted work (the region path never reads the crop cache).
-        if self.proto.supports_region_panning() {
+        if self.plan(self.page).is_ok_and(|(_, plan)| self.region_ok(&plan)) {
             return;
         }
         let last = self.doc.page_count().saturating_sub(1);
@@ -802,7 +824,7 @@ impl App {
             job.cx,
             job.cy,
             self.cell_scaling(),
-            self.sharpness.max_display_pixels(),
+            self.display_cap(),
         );
         let _ = self.encoded(job.page, &plan, false)?;
         Ok(())
@@ -906,12 +928,15 @@ impl App {
         }
 
         // Emit the page image: region panning (transmit once, then re-place a
-        // sub-rectangle while panning) where the backend supports it, else the
-        // per-window crop-encode path. A failed render (rare) shouldn't kill the
-        // viewer — show a message and let the user page away or quit.
-        let emitted = if self.proto.supports_region_panning() {
+        // sub-rectangle while panning) where the backend supports it and the full
+        // render fits the terminal, else the per-window crop-encode path. A failed
+        // render (rare) shouldn't kill the viewer — show a message and let the
+        // user page away or quit.
+        let emitted = if self.region_ok(&plan) {
             self.emit_region(&plan, &at)
         } else {
+            // The crop replaces any resident full image; re-transmit on return.
+            self.resident = None;
             self.emit_crop(&plan, &at)
         };
         if emitted.is_err() {
