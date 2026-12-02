@@ -183,6 +183,12 @@ fn in_herdr() -> bool {
         || matches!(std::env::var("TERM_PROGRAM").as_deref(), Ok("herdr"))
 }
 
+/// The terminal's per-image pixel limit for the probe-free `print` path: the
+/// herdr cap when running inside a herdr pane, else `None` (no limit).
+pub fn print_max_image_pixels() -> Option<u64> {
+    in_herdr().then_some(HERDR_MAX_IMAGE_PIXELS)
+}
+
 fn tmux_passthrough_on() -> bool {
     let output = Command::new("tmux")
         .args(["show-options", "-Apqv", "allow-passthrough"])
