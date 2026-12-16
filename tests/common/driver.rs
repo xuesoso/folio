@@ -51,6 +51,9 @@ pub struct Session {
 pub struct Cost {
     /// Action to last visible change; zero if nothing visible changed.
     pub latency: Duration,
+    /// From the first visible change to the last: above a frame or so, the new
+    /// picture was seen coming in piece by piece.
+    pub spread: Duration,
     pub stats: Stats,
     /// Visible images whose pixels never arrived.
     pub missing: usize,
@@ -146,15 +149,31 @@ impl Session {
             .last_visible_change
             .filter(|t| *t > start)
             .map_or(Duration::ZERO, |t| t - start + self.link.rtt);
-        Cost { latency, stats: self.term.take_stats(), missing: self.term.missing_ids().len() }
+        let last = self.term.last_visible_change;
+        let spread = self.term.first_visible_change.take().zip(last).map_or(Duration::ZERO, |(a, b)| b - a);
+        Cost { latency, spread, stats: self.term.take_stats(), missing: self.term.missing_ids().len() }
     }
 
     /// Type `keys` once and measure until the picture settles.
     pub fn act(&mut self, keys: &[u8], quiet: Duration) -> Cost {
         self.term.take_stats();
+        self.term.first_visible_change = None;
         let start = Instant::now();
         self.pty.send(keys);
         self.settle(quiet, Duration::from_secs(60));
+        self.cost_since(start)
+    }
+
+    /// Type `keys` once and measure for exactly `time`, as someone who does not
+    /// wait for output to end.
+    pub fn act_for(&mut self, keys: &[u8], time: Duration) -> Cost {
+        self.term.take_stats();
+        self.term.first_visible_change = None;
+        let start = Instant::now();
+        self.pty.send(keys);
+        while start.elapsed() < time {
+            self.pump((time - start.elapsed().min(time)).min(Duration::from_millis(5)));
+        }
         self.cost_since(start)
     }
 

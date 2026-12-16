@@ -20,11 +20,16 @@ use common::pty::Win;
 const WIN: Win = Win { cols: 200, rows: 51, cell_w: 20, cell_h: 40 };
 const QUIET: Duration = Duration::from_millis(250);
 
+/// Opens the sample with sending ahead turned off, so that what an action sends
+/// is what it needs.
 fn open(env: Env, scratch: &Path) -> Session {
-    open_in(env, scratch, WIN)
+    open_in(env, scratch, WIN, false)
 }
 
-fn open_in(env: Env, scratch: &Path, win: Win) -> Session {
+fn open_in(env: Env, scratch: &Path, win: Win, prefetch: bool) -> Session {
+    let conf = scratch.join("config/folio");
+    std::fs::create_dir_all(&conf).unwrap();
+    std::fs::write(conf.join("config.toml"), format!("prefetch = {}\n", if prefetch { "on" } else { "off" })).unwrap();
     let folio = Path::new(env!("CARGO_BIN_EXE_folio"));
     let cmd = folio_cmd(folio, &fixtures::text_pdf(), env, scratch);
     let mut s = Session::start(cmd, win, Link::LOCAL);
@@ -120,7 +125,7 @@ fn tiles_leave_no_gaps() {
         let win = Win { cols, rows, cell_w, cell_h };
         for env in [Env::Herdr, Env::Tmux] {
             let dir = Scratch::new(&format!("wire-gaps-{env:?}-{cell_w}"));
-            let mut s = open_in(env, &dir.0, win);
+            let mut s = open_in(env, &dir.0, win, false);
             // Keys pressed between looks: fit-width, then zoomed both ways.
             for key in ["_j", "++jl"] {
                 for k in key.chars() {
@@ -167,4 +172,45 @@ fn tiles_follow_the_session() {
         s.settle(Duration::from_millis(500), Duration::from_secs(5));
         assert!(s.term.images.is_empty(), "{env:?}: {} images left behind", s.term.images.len());
     }
+}
+
+/// With sending ahead on, the tiles for the next pan and the next page are in the
+/// terminal before the key is pressed, and quitting halfway leaves none there.
+#[test]
+fn what_comes_next_is_already_there() {
+    for env in [Env::Herdr, Env::Tmux] {
+        let dir = Scratch::new(&format!("wire-ahead-{env:?}"));
+        // A smaller window, as pacing spreads the tiles over several seconds.
+        let win = Win { cols: 120, rows: 41, cell_w: 10, cell_h: 20 };
+        let mut s = open_in(env, &dir.0, win, true);
+        for key in ["_", "j", "j", "k"] {
+            s.act(key.as_bytes(), QUIET);
+            s.settle(Duration::from_millis(2000), Duration::from_secs(30));
+        }
+        assert!(s.term.missing_ids().is_empty());
+        for key in ["j", "n", "p"] {
+            let held: std::collections::HashSet<u32> = s.term.images.keys().copied().collect();
+            let before = s.term.visible_ids();
+            s.act(key.as_bytes(), QUIET);
+            let now = s.term.visible_ids();
+            assert_ne!(before, now, "{env:?} {key}: nothing moved");
+            let late: Vec<_> = now.difference(&held).collect();
+            assert!(late.is_empty(), "{env:?} {key}: {} tiles were not there yet", late.len());
+            s.settle(Duration::from_millis(2000), Duration::from_secs(60));
+        }
+        s.act(b"\x0c", Duration::from_millis(50)); // start over, then quit at once
+        s.pty.send(b"q");
+        s.settle(Duration::from_millis(500), Duration::from_secs(5));
+        assert!(s.term.images.is_empty(), "{env:?}: {} images left behind", s.term.images.len());
+    }
+}
+
+/// Turned off, an idle viewer sends nothing.
+#[test]
+fn prefetch_off_stays_quiet() {
+    let dir = Scratch::new("wire-quiet");
+    let mut s = open(Env::Herdr, &dir.0);
+    act(&mut s, "_");
+    let c = s.act(b"", Duration::from_millis(1200));
+    assert_eq!(c.stats.bytes, 0);
 }

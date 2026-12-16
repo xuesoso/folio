@@ -104,6 +104,8 @@ pub struct FakeTerm {
     pub stats: Stats,
     /// When the visible picture last changed.
     pub last_visible_change: Option<Instant>,
+    /// When it first changed since this was last reset.
+    pub first_visible_change: Option<Instant>,
     /// Replies to write back to the program.
     pub replies: Vec<u8>,
 }
@@ -124,6 +126,7 @@ impl FakeTerm {
             incoming: None,
             stats: Stats::default(),
             last_visible_change: None,
+            first_visible_change: None,
             replies: Vec::new(),
         }
     }
@@ -331,7 +334,9 @@ impl FakeTerm {
     }
 
     fn touch(&mut self) {
-        self.last_visible_change = Some(Instant::now());
+        let now = Instant::now();
+        self.last_visible_change = Some(now);
+        self.first_visible_change.get_or_insert(now);
     }
 
     fn text(&mut self, b: &[u8]) -> Option<usize> {
@@ -453,7 +458,8 @@ impl FakeTerm {
         let (id, pid) = (num(ctl, b'i'), num(ctl, b'p'));
         let (cols, rows) = (num(ctl, b'c'), num(ctl, b'r'));
         if num(ctl, b'U') == 1 {
-            if self.virtuals.insert(id, (cols, rows)) != Some((cols, rows)) || self.visible_ids().contains(&id) {
+            self.virtuals.insert(id, (cols, rows));
+            if self.visible_ids().contains(&id) {
                 self.touch();
             }
             return;

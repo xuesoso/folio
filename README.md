@@ -118,13 +118,14 @@ folio gen-config
 ```
 
 This writes a template with every option commented out (it never overwrites an
-existing config). Four settings are supported — `theme`, `sharpness`, `fit`, and
-`latex_engine`:
+existing config). Five settings are supported — `theme`, `sharpness`, `fit`,
+`prefetch`, and `latex_engine`:
 
 ```toml
 theme = nord            # off | nord | auto
 sharpness = high        # low | medium | high | full
 fit = width             # page | width   (zoom levels are not configurable)
+prefetch = on           # on | off   (send ahead inside herdr/tmux, see Terminal notes)
 latex_engine = tectonic # command used to compile .tex files (see LaTeX, below)
 ```
 
@@ -244,9 +245,12 @@ page's background). Try it with `folio samples/sample.png`.
   terminal must support the chosen protocol.
 - **Slow links:** behind tmux or herdr, pages go out in tiles that stay in the
   terminal, so panning sends only what it uncovers and panning back sends no
-  image at all. Turning on ssh compression (`ssh -C`, or `Compression yes` in
-  `~/.ssh/config`) helps a lot in **herdr**, which forwards images as raw pixels:
-  text and plots shrink by 20x or more, photos by about half.
+  image at all. While you read, the rest of the page and the next ones are sent
+  ahead, into the terminal's image memory, so that they are there when you get to
+  them; `prefetch = off` in the config stops that, say on a metered link. Turning
+  on ssh compression (`ssh -C`, or `Compression yes` in `~/.ssh/config`) helps a
+  lot in **herdr**, which forwards images as raw pixels: text and plots shrink by
+  20x or more, photos by about half.
 - **Reattaching tmux** from another terminal leaves the page blank if the window
   size stays the same, because that terminal never received the images. Press
   `Ctrl`+`L` to send them again.

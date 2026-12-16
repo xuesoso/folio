@@ -13,6 +13,7 @@
 //!   --rate MBIT  --rtt MS             simulate a link (default unlimited, 0)
 //!   --compress on                     compress the link like `ssh -C`
 //!   --quiet MS                        "settled" after this long (default 400)
+//!   --prefetch on|off                 folio's `prefetch` setting (default on)
 //!   --save DIR                        write the final picture of each run there
 //!
 //! With `-- COMMAND...` that command runs instead, e.g. to measure a real link:
@@ -41,6 +42,7 @@ struct Opts {
     win: Win,
     link: Link,
     quiet: Duration,
+    prefetch: String,
     save: Option<PathBuf>,
     typed: Option<String>,
     command: Vec<String>,
@@ -60,6 +62,7 @@ fn parse() -> Opts {
         win: Win { cols: 200, rows: 51, cell_w: 20, cell_h: 40 },
         link: Link::LOCAL,
         quiet: Duration::from_millis(400),
+        prefetch: "on".into(),
         save: None,
         typed: None,
         command: Vec::new(),
@@ -81,6 +84,7 @@ fn parse() -> Opts {
             "--rtt" => o.link.rtt = Duration::from_millis(v.parse().expect("ms")),
             "--compress" => o.link.compress = v == "on",
             "--quiet" => o.quiet = Duration::from_millis(v.parse().expect("ms")),
+            "--prefetch" => o.prefetch = v,
             "--save" => o.save = Some(v.into()),
             "--type" => o.typed = Some(v),
             _ => panic!("unknown option {a}"),
@@ -169,9 +173,10 @@ fn report(name: &str, costs: &[Cost], model_herdr: bool) {
     let uploads: usize = costs.iter().map(|c| c.stats.uploads.len()).sum();
     let missing: usize = costs.iter().map(|c| c.missing).max().unwrap_or(0);
     print!(
-        "  {name:<14} p50 {:>7.1} ms  p95 {:>7.1} ms  {:>9.1} KB/action  {:>4.1} images",
+        "  {name:<14} p50 {:>7.1} ms  p95 {:>7.1} ms  piecemeal {:>6.1} ms  {:>9.1} KB/action  {:>4.1} images",
         percentile(&ms, 0.5),
         percentile(&ms, 0.95),
+        costs.iter().map(|c| c.spread.as_secs_f64() * 1e3).fold(0.0, f64::max),
         kb(|c| c.stats.wire_bytes),
         uploads as f64 / n,
     );
@@ -194,6 +199,9 @@ fn main() {
         };
         let home = scratch.0.join(name.replace('/', "_"));
         std::fs::create_dir_all(&home).unwrap();
+        let conf = home.join("config/folio");
+        std::fs::create_dir_all(&conf).unwrap();
+        std::fs::write(conf.join("config.toml"), format!("prefetch = {}\n", o.prefetch)).unwrap();
         let (cmd, typed, _mux) = launch(&o, &doc, &home);
         let rate = o.link.rate.map_or("unlimited".into(), |r| format!("{:.0} Mbit/s", r * 8.0 / 1e6));
         let rate = if o.link.compress { format!("{rate}, compressed") } else { rate };
@@ -245,6 +253,33 @@ fn main() {
             } else {
                 report(label, &costs, o.via == "herdr-env");
             }
+        }
+        // Reading on at a steady pace, not waiting for anything: what matters is
+        // whether the next part is there in time.
+        for (label, pace) in [("steady 1/s", 1000), ("steady 2/s", 500)] {
+            s.act(b"=", o.quiet);
+            s.act(b"_", o.quiet);
+            s.act(b"\x0c", o.quiet); // Ctrl+L: forget the tiles of earlier runs
+            let costs: Vec<Cost> = (0..12)
+                .map(|_| s.act_for(b"j", Duration::from_millis(pace)))
+                .filter(|c| c.latency > Duration::ZERO)
+                .collect();
+            if !costs.is_empty() {
+                report(label, &costs, o.via == "herdr-env");
+            }
+            s.settle(o.quiet, limit);
+        }
+        // Back and forth over tiles that are there already, while others are being
+        // sent ahead: those must not get in the way.
+        for key in ["=", "_", "+", "+", "j", "j", "\x0c", "k"] {
+            s.act(key.as_bytes(), o.quiet); // zoomed in, there is much to send
+        }
+        let costs: Vec<Cost> = (0..30)
+            .map(|n| s.act_for(if n % 2 == 0 { b"j" } else { b"k" }, Duration::from_millis(570)))
+            .filter(|c| c.latency > Duration::ZERO)
+            .collect();
+        if !costs.is_empty() {
+            report("while sending", &costs, o.via == "herdr-env");
         }
         s.act(b"=", o.quiet);
         s.act(b"_", o.quiet);

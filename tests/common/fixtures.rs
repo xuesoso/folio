@@ -50,7 +50,7 @@ pub fn plot_pdf(dir: &Path) -> PathBuf {
     path
 }
 
-/// A microscopy-like image: blurry blobs plus sensor noise, so it barely
+/// A photo-like image: blurry blobs plus sensor noise, so it barely
 /// compresses.
 pub fn photo_png(dir: &Path) -> PathBuf {
     let (w, h) = (2400u32, 3000u32);

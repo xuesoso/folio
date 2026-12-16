@@ -5,7 +5,7 @@
 //!
 //! These defaults take precedence over the per-file remembered state, so a value
 //! set here is applied on every open; a command-line flag still overrides for a
-//! single run. Only `theme`, `sharpness`, and `fit` are configurable — zoom is a
+//! single run. Of the view state only `theme`, `sharpness`, and `fit` are configurable — zoom is a
 //! transient view state and intentionally not settable here. `theme` also takes
 //! `auto`, which picks `nord` or `off` at startup from the terminal's background
 //! colour (queried with OSC 11; an unanswered query counts as light → `off`).
@@ -25,6 +25,9 @@ pub struct Config {
     /// Command used to compile `.tex` files. Opt-in: `None` means folio never
     /// runs an external program for LaTeX.
     pub latex_engine: Option<String>,
+    /// Send the surroundings of the view to the terminal ahead of time (herdr and
+    /// tmux). On unless set to `off`.
+    pub prefetch: Option<bool>,
 }
 
 impl Config {
@@ -69,6 +72,7 @@ impl Config {
                 "theme" => cfg.theme = ThemeSetting::parse(value),
                 "sharpness" => cfg.sharpness = Sharpness::parse(value),
                 "fit" => cfg.fit = parse_fit(value),
+                "prefetch" => cfg.prefetch = parse_switch(value),
                 "latex_engine" | "latex-engine" if !value.is_empty() => {
                     cfg.latex_engine = Some(value.to_string());
                 }
@@ -84,6 +88,14 @@ fn parse_fit(s: &str) -> Option<Fit> {
     match s.trim().to_ascii_lowercase().as_str() {
         "page" | "fit-page" => Some(Fit::Page),
         "width" | "fit-width" => Some(Fit::Width),
+        _ => None,
+    }
+}
+
+fn parse_switch(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" => Some(true),
+        "off" | "false" | "no" => Some(false),
         _ => None,
     }
 }
@@ -161,6 +173,11 @@ const DEFAULT_CONFIG: &str = "\
 
 # Page fit mode.                        Values: page | width
 # fit = page
+
+# Inside herdr or tmux, send the rest of the page and the next ones while you
+# read, so they are there when you get to them. Turn off on a metered link.
+#                                       Values: on | off
+# prefetch = on
 
 # LaTeX engine for viewing .tex files. Opt-in: folio runs no external program
 # unless this is set. Known engines get the right arguments automatically and
@@ -289,6 +306,13 @@ mod tests {
             Some("tectonic")
         );
         assert!(Config::parse("").latex_engine.is_none());
+    }
+
+    #[test]
+    fn parses_prefetch() {
+        assert_eq!(Config::parse("prefetch = off\n").prefetch, Some(false));
+        assert_eq!(Config::parse("prefetch = On\n").prefetch, Some(true));
+        assert_eq!(Config::parse("prefetch = maybe\n").prefetch, None);
     }
 
     #[test]

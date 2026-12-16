@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::rc::Rc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::Result;
 use crate::cache::CacheKey;
@@ -58,6 +59,10 @@ const SLOTS: u8 = u8::MAX;
 /// herdr repeats every placement to its client on each frame, about 100 bytes a
 /// tile, so hold fewer there. Still more than any view needs (see the tests).
 const HERDR_SLOTS: u8 = 96;
+/// How long herdr gets to pass new tiles on, still parked, before they are put
+/// in place: long enough to land in separate frames. It sends each frame's images
+/// in turn, so placing them at once would show them trickling in.
+const HERDR_FRAME: Duration = Duration::from_millis(20);
 /// z-index of parked tiles. Below -2^30 an image is drawn underneath cells that
 /// have a background color, such as the status bar's.
 const PARK_Z: i32 = i32::MIN / 2 - 1;
@@ -295,7 +300,18 @@ impl TileLayer {
         self.keep(out)?;
         // Pixels first, so that the frame below changes everything at once.
         for (key, enc) in fresh {
-            self.transmit(out, grid, key, enc)?;
+            self.transmit(out, grid, key, enc, None)?;
+        }
+        if !self.tmux && !fresh.is_empty() {
+            let mut seq = Vec::new();
+            for (key, _) in fresh {
+                if let Some(r) = self.resident.get(key) {
+                    park_tile(&mut seq, self.id(r.slot), park);
+                }
+            }
+            out.write_all(&seq)?;
+            out.flush()?;
+            std::thread::sleep(HERDR_FRAME);
         }
 
         let mut seq = b"\x1b[?2026h".to_vec(); // begin synchronized update
@@ -323,9 +339,7 @@ impl TileLayer {
             self.parked.retain(|s| !placed.contains(s));
             for r in self.resident.values().filter(|r| !placed.contains(&r.slot)) {
                 if self.parked.insert(r.slot) {
-                    move_cursor(&mut seq, park.1, park.0);
-                    let id = tile_id(self.base_id, r.slot);
-                    seq.extend_from_slice(format!("\x1b_Ga=p,i={id},p=1,c=1,r=1,z={PARK_Z},C=1,q=2\x1b\\").as_bytes());
+                    park_tile(&mut seq, tile_id(self.base_id, r.slot), park);
                 }
             }
         }
@@ -333,6 +347,32 @@ impl TileLayer {
         seq.extend_from_slice(b"\x1b[?2026l");
         out.write_all(&seq)?;
         Ok(())
+    }
+
+    /// Send a tile that is not in view yet, unless that would push out one of
+    /// `wanted`. Returns whether the terminal holds it now.
+    pub fn send_ahead(
+        &mut self,
+        out: &mut dyn Write,
+        grid: &TileGrid,
+        (key, enc): (&CacheKey, &EncodedImage),
+        park: (u16, u16),
+        wanted: &HashSet<CacheKey>,
+    ) -> Result<bool> {
+        self.keep(out)?;
+        self.transmit(out, grid, key, enc, Some(wanted))?;
+        let Some(r) = self.resident.get(key) else { return Ok(false) };
+        if !self.tmux && self.parked.insert(r.slot) {
+            let mut seq = Vec::new();
+            park_tile(&mut seq, tile_id(self.base_id, r.slot), park);
+            out.write_all(&seq)?;
+        }
+        Ok(true)
+    }
+
+    /// Decoded bytes and number of tiles to keep in the terminal at most.
+    pub fn capacity(&self) -> (usize, usize) {
+        (self.budget, self.slots as usize)
     }
 
     /// See [`TMUX_KEEP`].
@@ -343,14 +383,26 @@ impl TileLayer {
         Ok(())
     }
 
-    fn transmit(&mut self, out: &mut dyn Write, grid: &TileGrid, key: &CacheKey, enc: &EncodedImage) -> Result<()> {
+    /// Send a tile's pixels, evicting others for it. With `wanted`, only tiles
+    /// outside that set; if that is not enough, the tile is not sent.
+    fn transmit(
+        &mut self,
+        out: &mut dyn Write,
+        grid: &TileGrid,
+        key: &CacheKey,
+        enc: &EncodedImage,
+        wanted: Option<&HashSet<CacheKey>>,
+    ) -> Result<()> {
         if self.resident.contains_key(key) {
             return Ok(());
         }
         let bytes = key.win_w as usize * key.win_h as usize * 4;
         let mut seq = Vec::with_capacity(enc.payload.len() + enc.payload.len() / 64 + 256);
-        let slot = self.make_room(&mut seq, bytes);
-        let Some(slot) = slot else { return Ok(()) };
+        let slot = self.make_room(&mut seq, bytes, wanted);
+        let Some(slot) = slot else {
+            out.write_all(&seq)?; // evictions may have happened all the same
+            return Ok(());
+        };
         let id = self.id(slot);
         let controls = if self.tmux {
             format!("a=T,U=1,f=100,i={id},p=1,c={},r={},q=2", grid.tile_cols, grid.tile_rows)
@@ -359,13 +411,15 @@ impl TileLayer {
         };
         self.kitty.emit_transmit(&mut seq, &controls, &enc.payload);
         out.write_all(&seq)?;
-        self.resident.insert(*key, Resident { slot, bytes, last_used: self.clock });
+        // A tile sent ahead ranks just behind the view: next to be used, we hope.
+        let last_used = if wanted.is_some() { self.clock.saturating_sub(1) } else { self.clock };
+        self.resident.insert(*key, Resident { slot, bytes, last_used });
         Ok(())
     }
 
     /// Evict the longest unused tiles until `bytes` more fit, and return a free
-    /// slot. Tiles of the view being drawn are never evicted.
-    fn make_room(&mut self, seq: &mut Vec<u8>, bytes: usize) -> Option<u8> {
+    /// slot. Tiles of the view last drawn are never evicted, nor any `wanted`.
+    fn make_room(&mut self, seq: &mut Vec<u8>, bytes: usize, wanted: Option<&HashSet<CacheKey>>) -> Option<u8> {
         loop {
             let used: usize = self.resident.values().map(|r| r.bytes).sum();
             let free = (1..=self.slots).find(|s| self.resident.values().all(|r| r.slot != *s));
@@ -375,10 +429,13 @@ impl TileLayer {
             let oldest = self
                 .resident
                 .iter()
-                .filter(|(_, r)| r.last_used < self.clock)
+                .filter(|(k, r)| r.last_used < self.clock && wanted.is_none_or(|w| !w.contains(k)))
                 .min_by_key(|(_, r)| (r.last_used, r.slot))
                 .map(|(k, _)| *k);
-            let Some(key) = oldest else { return free }; // all in view: exceed the budget
+            let Some(key) = oldest else {
+                // A view has to be shown whole, whatever the budget.
+                return free.filter(|_| wanted.is_none());
+            };
             let r = self.resident.remove(&key).expect("key just found");
             self.placed.remove(&r.slot);
             self.parked.remove(&r.slot);
@@ -433,6 +490,12 @@ impl TileLayer {
         out.write_all(&seq)?;
         Ok(())
     }
+}
+
+/// Place a tile in one cell, underneath it.
+fn park_tile(seq: &mut Vec<u8>, id: u32, park: (u16, u16)) {
+    move_cursor(seq, park.1, park.0);
+    seq.extend_from_slice(format!("\x1b_Ga=p,i={id},p=1,c=1,r=1,z={PARK_Z},C=1,q=2\x1b\\").as_bytes());
 }
 
 /// Image id of a tile. The viewer's own ids fit in 24 bits, so a nonzero high

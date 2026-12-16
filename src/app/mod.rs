@@ -12,11 +12,11 @@
 
 pub mod state;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::cursor::MoveTo;
 use crossterm::event::{
@@ -46,6 +46,20 @@ const CACHE_BUDGET_BYTES: usize = 96 * 1024 * 1024;
 /// Cap on a single full-page render, to bound memory and encode time. Beyond
 /// this, zoom becomes "digital" (crop of a capped-resolution render).
 const MAX_FULL_PIXELS: u64 = 16_000_000;
+/// Full-page renders to keep besides the one on screen, and their total size.
+const SPARE_RENDERS: usize = 2;
+const SPARE_RENDER_BYTES: usize = 160 * 1024 * 1024;
+/// Sending tiles ahead: how long to let the user be idle first, and the pace.
+/// There is no telling how fast the link is or how much is still under way, and
+/// whatever is delays the next key press. So assume a modest 20 Mbit/s, or twice
+/// that behind herdr, whose raw pixels ssh can compress. But after `AHEAD_PATIENCE`
+/// whatever was sent has most likely arrived.
+const AHEAD_IDLE: Duration = Duration::from_millis(300);
+const AHEAD_BYTES_PER_SEC: f64 = 2_500_000.0;
+const AHEAD_PATIENCE: Duration = Duration::from_secs(4);
+/// How many pan steps and pages to send ahead at most.
+const AHEAD_STEPS: usize = 12;
+const AHEAD_PAGES: usize = 2;
 const ZOOM_STEP: f32 = 1.2;
 const ZOOM_MIN: f32 = 0.25;
 const ZOOM_MAX: f32 = 6.0;
@@ -75,6 +89,16 @@ struct ViewJob {
     fit: Fit,
     cx: f32,
     cy: f32,
+}
+
+/// A tile to send to the terminal before it comes into view.
+struct AheadTile {
+    page: usize,
+    grid: TileGrid,
+    key: CacheKey,
+    tile: VisibleTile,
+    /// Part of the most likely next view: send without waiting.
+    next: bool,
 }
 
 /// The last interaction, used to predict the next view to pre-encode.
@@ -115,7 +139,9 @@ pub struct App {
     /// Pan center as a fraction [0,1] of the full render (zoom keeps this fixed).
     cx: f32,
     cy: f32,
-    last_full: Option<FullRender>,
+    /// Page renders kept for cutting views from: the one on screen first, then
+    /// up to [`SPARE_RENDERS`] others, oldest first.
+    renders: VecDeque<FullRender>,
     last_area: Option<Placement>,
     /// Region-panning resident key `(page, render_w, rotation, theme)`: while it
     /// stays equal, panning just re-places the transmitted image instead of
@@ -126,6 +152,14 @@ pub struct App {
     /// in the terminal. `None` elsewhere; when set, it draws every page view.
     tiles: Option<TileLayer>,
     prefetch: VecDeque<ViewJob>,
+    /// Tiles to send ahead, all of them by key (these must not push each other
+    /// out of the terminal), and when the next one may go.
+    ahead: VecDeque<AheadTile>,
+    ahead_keys: HashSet<CacheKey>,
+    ahead_due: Instant,
+    /// When everything sent so far should have arrived, at the assumed pace.
+    link_free: Instant,
+    send_ahead: bool,
     /// Last interaction, to predict and pre-encode the next view.
     motion: Motion,
     /// Set by input handling; cleared after a redraw.
@@ -193,11 +227,16 @@ impl App {
             rotation: Rotation::None,
             cx: 0.5,
             cy: 0.0,
-            last_full: None,
+            renders: VecDeque::new(),
             last_area: None,
             resident: None,
             tiles,
             prefetch: VecDeque::new(),
+            ahead: VecDeque::new(),
+            ahead_keys: HashSet::new(),
+            ahead_due: Instant::now(),
+            link_free: Instant::now(),
+            send_ahead: defaults.prefetch.unwrap_or(true),
             motion: Motion::None,
             dirty: false,
             break_batch: false,
@@ -220,7 +259,7 @@ impl App {
         } else {
             fresh
         };
-        self.last_full = None;
+        self.renders.clear();
         self.refresh()
     }
 
@@ -249,10 +288,12 @@ impl App {
 
         let mut quit = false;
         while !quit {
-            let timeout = if self.prefetch.is_empty() {
-                Duration::from_millis(200)
+            let timeout = if !self.prefetch.is_empty() {
+                Duration::ZERO
+            } else if !self.ahead.is_empty() {
+                self.ahead_due.saturating_duration_since(Instant::now()).min(Duration::from_millis(200))
             } else {
-                Duration::from_millis(0)
+                Duration::from_millis(200)
             };
 
             // Wait on the terminal ourselves rather than blocking inside
@@ -312,6 +353,8 @@ impl App {
                 }
             } else if let Some(job) = self.prefetch.pop_front() {
                 let _ = self.warm(job);
+            } else if !self.ahead.is_empty() && Instant::now() >= self.ahead_due {
+                self.send_next_ahead()?;
             }
         }
 
@@ -735,7 +778,7 @@ impl App {
     fn set_sharpness(&mut self, sharpness: Sharpness) {
         if sharpness != self.sharpness {
             self.sharpness = sharpness;
-            self.last_full = None; // render resolution changed -> re-rasterize
+            self.renders.clear(); // render resolution changed -> re-rasterize
             self.motion = Motion::None;
             self.dirty = true;
         }
@@ -779,6 +822,11 @@ impl App {
 
     fn enqueue_prefetch(&mut self) {
         self.prefetch.clear();
+        self.ahead.clear();
+        let sending = self.send_ahead && self.tiles.is_some();
+        if sending {
+            let _ = self.enqueue_ahead();
+        }
         // Region panning re-places instantly, so warming encoded crops would be
         // wasted work (the region path never reads the crop cache).
         if self.tiles.is_none() && self.plan(self.page).is_ok_and(|(_, plan)| self.region_ok(&plan)) {
@@ -789,7 +837,7 @@ impl App {
         // Predicted continuations of the current interaction come first — the
         // most likely next view — turning repeated pan/scroll/zoom into cache hits.
         match self.motion {
-            Motion::Pan(dcx, dcy) => {
+            Motion::Pan(dcx, dcy) if !sending => {
                 for k in 1..=2u8 {
                     let cx = (self.cx + dcx * k as f32).clamp(0.0, 1.0);
                     let cy = (self.cy + dcy * k as f32).clamp(0.0, 1.0);
@@ -814,7 +862,10 @@ impl App {
                     }
                 }
             }
-            Motion::None => {}
+            _ => {}
+        }
+        if sending {
+            return; // neighbors are sent, not just encoded
         }
 
         // Then neighbor pages, at their first-view (top) position.
@@ -834,6 +885,113 @@ impl App {
                 cy: 0.0,
             });
         }
+    }
+
+    /// List the tiles around the view, most likely needed first, up to half of what
+    /// the terminal may hold.
+    fn enqueue_ahead(&mut self) -> Result<()> {
+        let Some(tiles) = &self.tiles else { return Ok(()) };
+        if !matches!(self.mode, Mode::View) {
+            return Ok(());
+        }
+        let (max_bytes, max_tiles) = tiles.capacity();
+        let (vp, plan) = self.plan(self.page)?;
+        let Some(grid) = plan.grid else { return Ok(()) };
+        let last = self.doc.page_count().saturating_sub(1);
+        let (pos, max, step) = (plan.pan.pos, plan.pan.max, plan.pan.step);
+
+        // Views as (page, cx, cy), keeping to the pan direction (down at first).
+        let (dx, dy) = match self.motion {
+            Motion::Pan(x, _) if x != 0.0 => (x.signum(), 0.0),
+            Motion::Pan(_, y) if y < 0.0 => (0.0, -1.0),
+            _ => (0.0, 1.0),
+        };
+        let cell = |p: u32, d: f32, k: usize, step: u32, max: u32| {
+            (p as f32 + d * (k as u32 * step) as f32).clamp(0.0, max as f32) / max.max(1) as f32
+        };
+        let moved = |dx: f32, dy: f32, k: usize| {
+            (self.page, cell(pos.0, dx, k, step.0, max.0), cell(pos.1, dy, k, step.1, max.1))
+        };
+        let at_end = if dy < 0.0 { pos.1 == 0 } else { pos.1 == max.1 };
+        let next_page = (self.page < last).then_some((self.page + 1, self.cx, 0.0));
+        let prev_end = self.page.checked_sub(1).map(|p| (p, self.cx, 1.0));
+        let mut views = Vec::new();
+        views.push(match (dx == 0.0 && at_end, dy < 0.0) {
+            (true, true) => prev_end,
+            (true, false) => next_page,
+            _ => Some(moved(dx, dy, 1)),
+        });
+        views.push(Some(moved(dx, dy, 2)));
+        // All around, the next page, then on along this one. (Scrolling there step
+        // by step brings up each next view in time anyway.)
+        let on = if dy < 0.0 { -1.0 } else { 1.0 };
+        views.extend([(0.0, on), (1.0, 0.0), (-1.0, 0.0), (0.0, -on)].map(|(x, y)| Some(moved(x, y, 1))));
+        views.push(next_page);
+        views.extend((2..=AHEAD_STEPS).map(|k| Some(moved(0.0, on, k))));
+        views.extend((2..=AHEAD_PAGES).map(|k| (self.page + k <= last).then_some((self.page + k, self.cx, 0.0))));
+        views.push(self.page.checked_sub(1).map(|p| (p, self.cx, 0.0)));
+
+        let mut seen: HashSet<CacheKey> =
+            self.view_tiles(self.page, &grid, &plan, &plan.placement(&vp)).iter().map(|t| t.0).collect();
+        let mut keys = HashSet::new();
+        let mut bytes = 0;
+        'views: for (n, view) in views.into_iter().enumerate() {
+            let Some((page, cx, cy)) = view else { continue };
+            let plan = self.plan_at(self.display_aspect(page)?, &vp, self.fit, cx, cy);
+            let Some(grid) = plan.grid else { continue };
+            for (key, tile) in self.view_tiles(page, &grid, &plan, &plan.placement(&vp)) {
+                if !seen.insert(key) {
+                    continue;
+                }
+                bytes += key.win_w as usize * key.win_h as usize * 4;
+                if bytes > max_bytes / 2 || keys.len() >= max_tiles / 2 {
+                    break 'views;
+                }
+                keys.insert(key);
+                if !self.tiles.as_ref().is_some_and(|t| t.is_resident(&key)) {
+                    self.ahead.push_back(AheadTile { page, grid, key, tile, next: n == 0 });
+                }
+            }
+        }
+        self.ahead_keys = keys;
+        self.schedule_ahead(Instant::now() + AHEAD_IDLE);
+        Ok(())
+    }
+
+    /// When the next tile may go: at once if the next view needs it, else not
+    /// before `idle` and not while earlier ones are probably still under way.
+    fn schedule_ahead(&mut self, idle: Instant) {
+        let next = self.ahead.front().is_some_and(|t| t.next);
+        self.ahead_due = if next { Instant::now() } else { idle.max(self.link_free) };
+    }
+
+    /// Account for `bytes` just sent.
+    fn count_sent(&mut self, bytes: usize) {
+        let rate = if self.caps.in_tmux { AHEAD_BYTES_PER_SEC } else { AHEAD_BYTES_PER_SEC * 2.0 };
+        let now = Instant::now();
+        let free = self.link_free.max(now) + Duration::from_secs_f64(bytes as f64 / rate);
+        self.link_free = free.min(now + AHEAD_PATIENCE);
+    }
+
+    /// Send the next tile ahead, and schedule the one after it.
+    fn send_next_ahead(&mut self) -> Result<()> {
+        let Some(job) = self.ahead.pop_front() else { return Ok(()) };
+        let Ok(ready) = self.encode_tiles(job.page, &job.grid, &[(job.key, job.tile)], false) else {
+            return Ok(()); // a page that does not render says so when it is opened
+        };
+        let park = (0, self.caps.size.rows.saturating_sub(1));
+        let mut sent = 0;
+        let idle = if job.next { Instant::now() + AHEAD_IDLE } else { Instant::now() };
+        if let (Some(tiles), Some((key, enc))) = (&mut self.tiles, ready.first()) {
+            if !tiles.send_ahead(self.term.out(), &job.grid, (key, enc), park, &self.ahead_keys)? {
+                self.ahead.clear(); // full
+            }
+            sent = enc.size();
+            self.term.flush()?;
+        }
+        self.count_sent(sent);
+        self.schedule_ahead(idle);
+        Ok(())
     }
 
     /// Warm a predicted view's crop into the cache (without disturbing the
@@ -951,12 +1109,13 @@ impl App {
         set_full: bool,
     ) -> Result<Rc<RgbaImage>> {
         let rotation = self.rotation;
-        if let Some(f) = &self.last_full
-            && f.page == page
-            && f.render_w == render_w
-            && f.rotation == rotation
-        {
-            return Ok(f.img.clone());
+        let is_it = |f: &FullRender| f.page == page && f.render_w == render_w && f.rotation == rotation;
+        if let Some(at) = self.renders.iter().position(is_it) {
+            let img = self.renders[at].img.clone();
+            if set_full && let Some(f) = self.renders.remove(at) {
+                self.renders.push_front(f);
+            }
+            return Ok(img);
         }
         // Rasterize in the page's own orientation; for axis-swapping rotations the
         // unrotated width is the display *height*.
@@ -974,13 +1133,15 @@ impl App {
             Rotation::None => rendered,
             r => rendered.rotated(r.quarter_turns()),
         });
+        let full = FullRender { page, render_w, rotation, img: img.clone() };
         if set_full {
-            self.last_full = Some(FullRender {
-                page,
-                render_w,
-                rotation,
-                img: img.clone(),
-            });
+            self.renders.push_front(full);
+        } else {
+            self.renders.push_back(full);
+        }
+        let spare = |r: &VecDeque<FullRender>| r.iter().skip(1).map(|f| f.img.data.len()).sum::<usize>();
+        while self.renders.len() > 1 + SPARE_RENDERS || (self.renders.len() > 1 && spare(&self.renders) > SPARE_RENDER_BYTES) {
+            self.renders.remove(1);
         }
         Ok(img)
     }
@@ -1056,6 +1217,7 @@ impl App {
     fn emit_tiles(&mut self, grid: &TileGrid, plan: &ViewPlan, at: &Placement) -> Result<()> {
         let view = self.view_tiles(self.page, grid, plan, at);
         let fresh = self.encode_tiles(self.page, grid, &view, true)?;
+        self.count_sent(fresh.iter().map(|(_, enc)| enc.size()).sum());
         let status_row = self.caps.size.rows.saturating_sub(1);
         match &mut self.tiles {
             Some(tiles) => tiles.draw(self.term.out(), grid, &view, &fresh, (0, status_row)),
