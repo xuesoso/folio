@@ -22,6 +22,14 @@ use crate::terminal::geometry::TermSize;
 use crate::terminal::query::query;
 
 const PROBE_DEADLINE: Duration = Duration::from_millis(200);
+/// The same inside tmux, where replies come from the *outer* terminal and may
+/// have to cross an ssh link both ways. Only a terminal that never answers costs
+/// this much; otherwise we stop at its reply.
+const TMUX_PROBE_DEADLINE: Duration = Duration::from_millis(1000);
+
+/// Device status report: every terminal answers `ESC [ 0 n`.
+const DSR_QUERY: &[u8] = b"\x1b[5n";
+const DSR_REPLY: &[u8] = b"\x1b[0n";
 
 /// Largest single kitty image (in pixels) herdr will forward to the outer
 /// terminal. herdr decodes each pane image to RGBA and re-sends it base64'd in
@@ -126,6 +134,10 @@ fn run_probe(
         req.extend_from_slice(KITTY_QUERY);
     } else if passthrough_ok {
         req.extend_from_slice(&passthrough_wrap(KITTY_QUERY));
+        // tmux answers DA1 itself, at once, while the kitty reply is still on its
+        // way from the outer terminal. So ask that terminal one more question it
+        // is sure to answer, after the kitty one, and wait for that too.
+        req.extend_from_slice(&passthrough_wrap(DSR_QUERY));
     }
     if want_bg {
         // Background colour. Sent raw even inside tmux, which answers it itself
@@ -134,7 +146,9 @@ fn run_probe(
     }
     req.extend_from_slice(b"\x1b[c"); // DA1 — terminator + sixel attribute
 
-    let buf = query(term.out(), &req, PROBE_DEADLINE, da1_complete)?;
+    let outer = in_tmux && passthrough_ok;
+    let deadline = if outer { TMUX_PROBE_DEADLINE } else { PROBE_DEADLINE };
+    let buf = query(term.out(), &req, deadline, |b| probe_complete(b, outer))?;
 
     let mut cell_px = parse_csi_size(&buf, 6);
     if cell_px.is_none()
@@ -203,9 +217,12 @@ fn tmux_passthrough_on() -> bool {
     }
 }
 
-fn tmux_client_termname() -> Option<String> {
+/// What tmux knows about the terminal it is attached from: its `TERM`, and the
+/// name it gave when asked (tmux ≥ 3.2) — which survives an ssh session that
+/// had to settle for `TERM=xterm-256color`.
+fn tmux_client_terminal() -> Option<String> {
     let output = Command::new("tmux")
-        .args(["display-message", "-p", "#{client_termname}"])
+        .args(["display-message", "-p", "#{client_termname} #{client_termtype}"])
         .output()
         .ok()?;
     let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -223,7 +240,7 @@ fn kitty_capable_env(in_tmux: bool) -> bool {
     if let Ok(v) = std::env::var("TERM_PROGRAM") {
         names.push(v);
     }
-    if in_tmux && let Some(v) = tmux_client_termname() {
+    if in_tmux && let Some(v) = tmux_client_terminal() {
         names.push(v);
     }
     names.iter().any(|n| {
@@ -253,6 +270,12 @@ fn da1_complete(buf: &[u8]) -> bool {
         Some(start) => buf[start + 3..].contains(&b'c'),
         None => false,
     }
+}
+
+/// True once every reply we wait for is in: DA1, plus — when we also asked the
+/// terminal outside tmux (`outer`) — that terminal's status report.
+fn probe_complete(buf: &[u8], outer: bool) -> bool {
+    da1_complete(buf) && (!outer || find(buf, DSR_REPLY).is_some())
 }
 
 /// DA1 attribute `4` indicates sixel graphics support.
@@ -329,6 +352,20 @@ fn parse_csi_size(buf: &[u8], code: u32) -> Option<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// tmux's own DA1 reply arrives a round trip before anything the outer
+    /// terminal says; stopping there would miss its kitty reply.
+    #[test]
+    fn tmux_probe_waits_for_the_outer_terminal() {
+        let mut buf = b"\x1b[?1;2;4c".to_vec();
+        assert!(probe_complete(&buf, false));
+        assert!(!probe_complete(&buf, true));
+        buf.extend_from_slice(b"\x1b_Gi=4294967295;OK\x1b\\");
+        assert!(!probe_complete(&buf, true));
+        buf.extend_from_slice(b"\x1b[0n");
+        assert!(probe_complete(&buf, true));
+        assert!(kitty_ok(&buf));
+    }
 
     #[test]
     fn da1_with_sixel() {
