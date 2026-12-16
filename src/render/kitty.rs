@@ -34,7 +34,7 @@ use crate::render::kitty_diacritics::ROWCOLUMN_DIACRITICS;
 use crate::render::rgba::RgbaImage;
 use crate::render::{EncodedImage, ImageProtocol, Placement, SrcRect, move_cursor, passthrough_wrap};
 
-const PLACEHOLDER: char = '\u{10EEEE}';
+pub(super) const PLACEHOLDER: char = '\u{10EEEE}';
 /// Placement id of the single virtual placement each image gets on the tmux path.
 const VIRTUAL_PID: u32 = 1;
 const CHUNK: usize = 4096;
@@ -98,14 +98,14 @@ impl KittyProtocol {
         }
     }
 
-    fn emit_delete_id(&self, seq: &mut Vec<u8>, id: u32) {
+    pub(super) fn emit_delete_id(&self, seq: &mut Vec<u8>, id: u32) {
         let apc = format!("\x1b_Ga=d,d=I,i={id}\x1b\\");
         self.push(seq, apc.as_bytes());
     }
 
     /// Transmit + display, chunked. `controls` is the first chunk's control block
     /// (without the trailing `m=` flag, which we add).
-    fn emit_transmit(&self, seq: &mut Vec<u8>, controls: &str, payload: &[u8]) {
+    pub(super) fn emit_transmit(&self, seq: &mut Vec<u8>, controls: &str, payload: &[u8]) {
         let mut offset = 0;
         let mut first = true;
         loop {
@@ -184,7 +184,7 @@ impl KittyProtocol {
     /// Display the source rectangle `src` of image `id`, scaled into the cell box
     /// `at`, under placement id `pid`. `a=p` (put) reuses already-transmitted data,
     /// so no pixels cross the wire — the fast pan path.
-    fn emit_place_region(&self, seq: &mut Vec<u8>, id: u32, pid: u32, src: &SrcRect, at: &Placement) {
+    pub(super) fn emit_place_region(&self, seq: &mut Vec<u8>, id: u32, pid: u32, src: &SrcRect, at: &Placement) {
         move_cursor(seq, at.row, at.col);
         let apc = format!(
             "\x1b_Ga=p,i={id},p={pid},x={},y={},w={},h={},c={},r={},C=1,q=2\x1b\\",
@@ -195,7 +195,7 @@ impl KittyProtocol {
 
     /// Delete just one placement of an image, keeping the image data resident
     /// (lowercase `d=i` frees no pixels) so further regions can still be placed.
-    fn emit_delete_placement(&self, seq: &mut Vec<u8>, id: u32, pid: u32) {
+    pub(super) fn emit_delete_placement(&self, seq: &mut Vec<u8>, id: u32, pid: u32) {
         let apc = format!("\x1b_Ga=d,d=i,i={id},p={pid}\x1b\\");
         self.push(seq, apc.as_bytes());
     }
@@ -309,16 +309,25 @@ impl ImageProtocol for KittyProtocol {
 
 /// Encode an image to PNG with fast compression (fdeflate-backed).
 pub(crate) fn encode_png(img: &RgbaImage) -> Result<Vec<u8>> {
+    write_png(img.width, img.height, png::ColorType::Rgba, &img.data)
+}
+
+/// The same without the alpha channel, for opaque images: smaller and faster.
+pub(crate) fn encode_png_rgb(img: &RgbaImage) -> Result<Vec<u8>> {
+    write_png(img.width, img.height, png::ColorType::Rgb, &img.to_rgb())
+}
+
+fn write_png(width: u32, height: u32, color: png::ColorType, data: &[u8]) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
-    let mut encoder = png::Encoder::new(&mut buf, img.width, img.height);
-    encoder.set_color(png::ColorType::Rgba);
+    let mut encoder = png::Encoder::new(&mut buf, width, height);
+    encoder.set_color(color);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fast);
     let mut writer = encoder
         .write_header()
         .map_err(|e| anyhow::anyhow!("png header: {e}"))?;
     writer
-        .write_image_data(&img.data)
+        .write_image_data(data)
         .map_err(|e| anyhow::anyhow!("png data: {e}"))?;
     writer
         .finish()

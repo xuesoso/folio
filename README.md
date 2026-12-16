@@ -155,6 +155,7 @@ the per-file state. Zoom level is never read from the config.
 | `i` | Toggle Nord dark mode (off ↔ nord) |
 | `m` | Toggle bookmark on the current page |
 | `'` (or `` ` ``) | Bookmark list (`j`/`k` move, `Enter` jump, `d` delete, `Esc` close) |
+| `Ctrl`+`L` | Redraw, sending the page again |
 | `?` | Help overlay |
 | `q` / `Esc` | Quit (resumes here next time) |
 
@@ -241,6 +242,14 @@ page's background). Try it with `folio samples/sample.png`.
   (tmux ≥ 3.3). For sixel, use tmux ≥ 3.4 with `set -as terminal-features ',*:sixel'`.
 - **SSH:** works — only the encoded image bytes cross the wire. The *client*
   terminal must support the chosen protocol.
+- **Slow links:** behind tmux or herdr, pages go out in tiles that stay in the
+  terminal, so panning sends only what it uncovers and panning back sends no
+  image at all. Turning on ssh compression (`ssh -C`, or `Compression yes` in
+  `~/.ssh/config`) helps a lot in **herdr**, which forwards images as raw pixels:
+  text and plots shrink by 20x or more, photos by about half.
+- **Reattaching tmux** from another terminal leaves the page blank if the window
+  size stays the same, because that terminal never received the images. Press
+  `Ctrl`+`L` to send them again.
 - **Nested tmux** (a local tmux *and* a remote tmux over SSH) is not generally
   supported: the inner process can't address the outer multiplexer. Use a single
   tmux layer, or enable sixel on both tmux instances and force `--backend sixel`.
@@ -252,7 +261,8 @@ page's background). Try it with `folio samples/sample.png`.
   typesetter in `markdown/math/`) and LaTeX (`latex.rs`) → PDF converters, and the direct static-image backend (`image.rs`).
 - `render/` — terminal capability detection (`caps`) and the `kitty` / `sixel`
   image protocols, behind an `ImageProtocol` trait (which also exposes optional
-  region panning — transmit-once + sub-rectangle placement — for kitty).
+  region panning — transmit-once + sub-rectangle placement — for kitty). `tiles`
+  does the same in cell-aligned pieces where a multiplexer is in the way.
 - `terminal/` — RAII terminal setup, size/pixel detection, and bounded terminal
   queries.
 - `cache.rs` — LRU cache of encoded page crops.

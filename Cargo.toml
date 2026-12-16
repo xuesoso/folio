@@ -41,6 +41,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+# Models `ssh -C` in examples/panbench.rs. Already in the tree via png.
+flate2 = "1"
+
 # Optimize dependencies even in debug builds. Pure-Rust renderers (hayro/vello)
 # are compute-heavy and ~30-60x slower when unoptimized, which makes `cargo run`
 # painfully slow; this keeps our own crate debuggable while making deps fast.

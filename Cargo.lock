@@ -342,6 +342,7 @@ dependencies = [
  "anyhow",
  "crossterm",
  "dirs",
+ "flate2",
  "hayro",
  "icy_sixel",
  "image",

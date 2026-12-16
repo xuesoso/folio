@@ -8,6 +8,7 @@ pub mod kitty;
 mod kitty_diacritics;
 pub mod rgba;
 pub mod sixel;
+pub mod tiles;
 
 use std::io::Write;
 
@@ -129,6 +130,14 @@ pub fn make_protocol(caps: &TermCaps) -> Box<dyn ImageProtocol> {
         }
         Backend::Sixel => Box::new(sixel::SixelProtocol::new()),
     }
+}
+
+/// The tile layer for kitty graphics behind a multiplexer, where the whole page
+/// cannot stay resident as one image; `None` where `proto` pans well by itself.
+pub fn make_tiles(caps: &TermCaps) -> Option<tiles::TileLayer> {
+    let tmux = caps.in_tmux && caps.passthrough_ok;
+    let wanted = caps.backend == Backend::Kitty && (tmux || caps.max_image_pixels.is_some());
+    wanted.then(|| tiles::TileLayer::new(viewer_image_ids()[0], tmux))
 }
 
 /// Append a 1-based absolute cursor-move (`CSI row;col H`) for a 0-based cell.

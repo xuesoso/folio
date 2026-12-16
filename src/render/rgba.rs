@@ -103,6 +103,36 @@ impl RgbaImage {
         out
     }
 
+    /// Like [`crop`](Self::crop), but always `w`×`h`: pixels past the right and
+    /// bottom edges repeat the image's last column and row.
+    pub fn crop_extended(&self, x: u32, y: u32, w: u32, h: u32) -> RgbaImage {
+        let mut out = RgbaImage::new(w, h);
+        if self.is_empty() || w == 0 {
+            return out;
+        }
+        let x = x.min(self.width - 1) as usize;
+        let copy = (self.width as usize - x).min(w as usize);
+        for (row, dst) in out.data.chunks_exact_mut(w as usize * 4).enumerate() {
+            let sy = (y as usize + row).min(self.height as usize - 1);
+            let src = &self.data[(sy * self.width as usize + x) * 4..][..copy * 4];
+            let (head, tail) = dst.split_at_mut(copy * 4);
+            head.copy_from_slice(src);
+            for px in tail.chunks_exact_mut(4) {
+                px.copy_from_slice(&src[(copy - 1) * 4..]);
+            }
+        }
+        out
+    }
+
+    /// The pixels without their alpha channel.
+    pub fn to_rgb(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.data.len() / 4 * 3);
+        for px in self.data.chunks_exact(4) {
+            out.extend_from_slice(&px[..3]);
+        }
+        out
+    }
+
     /// Center this image on an opaque `bg`-colored canvas of `canvas_w`×`canvas_h`
     /// (the canvas never shrinks below the image). Used by `folio print --bg` so
     /// the emitted graphic fills its whole cell box with the embedder's theme
@@ -140,6 +170,18 @@ mod tests {
         assert_eq!(c.width, 2);
         assert_eq!(c.height, 2);
         assert_eq!(&c.data[0..4], &[10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn crop_extended_repeats_the_edges() {
+        let mut img = RgbaImage::new(2, 2);
+        for (i, (x, y)) in [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter().enumerate() {
+            img.set_pixel(x, y, [i as u8, 0, 0, 255]);
+        }
+        let reds = |c: RgbaImage| c.data.chunks(4).map(|p| p[0]).collect::<Vec<_>>();
+        assert_eq!(reds(img.crop_extended(0, 0, 3, 3)), [0, 1, 1, 2, 3, 3, 2, 3, 3]);
+        assert_eq!(reds(img.crop_extended(1, 1, 2, 2)), [3, 3, 3, 3]);
+        assert_eq!(img.to_rgb(), [0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0]);
     }
 
     #[test]

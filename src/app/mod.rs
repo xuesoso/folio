@@ -35,6 +35,7 @@ use crate::cache::{CacheKey, RenderCache};
 use crate::config::Config;
 use crate::document::{Document, RenderRequest};
 use crate::render::rgba::RgbaImage;
+use crate::render::tiles::{TileGrid, TileLayer, VisibleTile};
 use crate::render::{Backend, EncodedImage, ImageProtocol, Placement, SrcRect, TermCaps};
 use crate::terminal::tty;
 use crate::terminal::{self, Terminal};
@@ -121,6 +122,9 @@ pub struct App {
     /// re-encoding a crop. Only used when the backend supports region panning;
     /// reset to `None` whenever the image is cleared so we re-transmit.
     resident: Option<(usize, u32, Rotation, u8)>,
+    /// Kitty graphics behind herdr or tmux: the page is shown as tiles that stay
+    /// in the terminal. `None` elsewhere; when set, it draws every page view.
+    tiles: Option<TileLayer>,
     prefetch: VecDeque<ViewJob>,
     /// Last interaction, to predict and pre-encode the next view.
     motion: Motion,
@@ -175,6 +179,7 @@ impl App {
             .or_else(|| state.theme.as_deref().and_then(Theme::parse))
             .unwrap_or_default();
 
+        let tiles = crate::render::make_tiles(&caps);
         Self {
             term,
             caps,
@@ -191,6 +196,7 @@ impl App {
             last_full: None,
             last_area: None,
             resident: None,
+            tiles,
             prefetch: VecDeque::new(),
             motion: Motion::None,
             dirty: false,
@@ -215,6 +221,15 @@ impl App {
             fresh
         };
         self.last_full = None;
+        self.refresh()
+    }
+
+    /// Redraw from scratch, sending every image again. A resize does this, as
+    /// tmux reattached from another terminal has none of them; so does `Ctrl+L`.
+    fn refresh(&mut self) -> Result<()> {
+        if let Some(tiles) = &mut self.tiles {
+            tiles.clear(self.term.out())?;
+        }
         self.force_clear = true;
         self.dirty = true;
         Ok(())
@@ -314,6 +329,9 @@ impl App {
             cols: s.cols,
             rows: s.rows,
         };
+        if let Some(tiles) = &mut self.tiles {
+            tiles.clear(self.term.out())?;
+        }
         self.proto.clear(self.term.out(), &full)?;
         self.term.flush()?;
         Ok(())
@@ -379,6 +397,9 @@ impl App {
             KeyCode::Char('q') | KeyCode::Esc => return Ok(true),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return Ok(true);
+            }
+            KeyCode::Char('l' | 'L') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.refresh()?
             }
 
             KeyCode::Char('j') | KeyCode::Char('s') | KeyCode::Down => self.scroll_down()?,
@@ -583,7 +604,9 @@ impl App {
     /// per-image limit the terminal imposes (herdr), so even the per-crop path
     /// never sends an image the terminal would drop.
     fn display_cap(&self) -> Option<u64> {
-        match (self.sharpness.max_display_pixels(), self.caps.max_image_pixels) {
+        // Tiles are each far below any per-image limit.
+        let image_cap = self.caps.max_image_pixels.filter(|_| self.tiles.is_none());
+        match (self.sharpness.max_display_pixels(), image_cap) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
@@ -604,16 +627,17 @@ impl App {
     fn plan(&self, page: usize) -> Result<(Viewport, ViewPlan)> {
         let vp = self.viewport();
         let aspect = self.display_aspect(page)?;
-        let plan = plan_view(
-            aspect,
-            &vp,
-            self.fit,
-            self.cx,
-            self.cy,
-            self.cell_scaling(),
-            self.display_cap(),
-        );
+        let plan = self.plan_at(aspect, &vp, self.fit, self.cx, self.cy);
         Ok((vp, plan))
+    }
+
+    fn plan_at(&self, aspect: f32, vp: &Viewport, fit: Fit, cx: f32, cy: f32) -> ViewPlan {
+        let plan = plan_view(aspect, vp, fit, cx, cy, self.cell_scaling(), self.display_cap());
+        if self.tiles.is_some() {
+            tiled_plan(plan, aspect, vp, fit, cx, cy)
+        } else {
+            plan
+        }
     }
 
     // ---- navigation / panning (state only; redraw is coalesced) -------------
@@ -643,16 +667,16 @@ impl App {
     }
 
     fn scroll_down(&mut self) -> Result<()> {
-        let (vp, plan) = self.plan(self.page)?;
-        let max_y = plan.render_h.saturating_sub(plan.win_h);
+        let (_, plan) = self.plan(self.page)?;
+        let max_y = plan.pan.max.1;
         if max_y == 0 {
             // Page fits vertically — nothing to scroll, so advance immediately.
             self.next_page();
         } else if self.cy < 1.0 {
             // Scrollable: scroll down. The press that reaches the bottom renders
             // the edge as its own frame (break_batch) so the next press flips.
-            let step = (vp.height_px / 6).max(1) as f32 / max_y as f32;
-            self.cy = (self.cy + step).min(1.0);
+            let step = plan.pan.step.1 as f32 / max_y as f32;
+            self.cy = (plan.pan.pos.1 as f32 / max_y as f32 + step).min(1.0);
             self.motion = Motion::Pan(0.0, step);
             self.dirty = true;
             if self.cy >= 1.0 {
@@ -666,14 +690,14 @@ impl App {
     }
 
     fn scroll_up(&mut self) -> Result<()> {
-        let (vp, plan) = self.plan(self.page)?;
-        let max_y = plan.render_h.saturating_sub(plan.win_h);
+        let (_, plan) = self.plan(self.page)?;
+        let max_y = plan.pan.max.1;
         if max_y == 0 {
             self.prev_page(false);
         } else if self.cy > 0.0 {
             // Scrollable: scroll up; reaching the top renders that edge first.
-            let step = (vp.height_px / 6).max(1) as f32 / max_y as f32;
-            self.cy = (self.cy - step).max(0.0);
+            let step = plan.pan.step.1 as f32 / max_y as f32;
+            self.cy = (plan.pan.pos.1 as f32 / max_y as f32 - step).max(0.0);
             self.motion = Motion::Pan(0.0, -step);
             self.dirty = true;
             if self.cy <= 0.0 {
@@ -688,13 +712,13 @@ impl App {
     }
 
     fn pan_h(&mut self, dir: f32) -> Result<()> {
-        let (vp, plan) = self.plan(self.page)?;
-        let max_x = plan.render_w.saturating_sub(plan.win_w);
+        let (_, plan) = self.plan(self.page)?;
+        let max_x = plan.pan.max.0;
         if max_x == 0 {
             return Ok(()); // nothing to pan
         }
-        let step = (vp.width_px / 6).max(1) as f32 / max_x as f32;
-        self.cx = (self.cx + dir * step).clamp(0.0, 1.0);
+        let step = plan.pan.step.0 as f32 / max_x as f32;
+        self.cx = (plan.pan.pos.0 as f32 / max_x as f32 + dir * step).clamp(0.0, 1.0);
         self.motion = Motion::Pan(dir * step, 0.0);
         self.dirty = true;
         Ok(())
@@ -757,7 +781,7 @@ impl App {
         self.prefetch.clear();
         // Region panning re-places instantly, so warming encoded crops would be
         // wasted work (the region path never reads the crop cache).
-        if self.plan(self.page).is_ok_and(|(_, plan)| self.region_ok(&plan)) {
+        if self.tiles.is_none() && self.plan(self.page).is_ok_and(|(_, plan)| self.region_ok(&plan)) {
             return;
         }
         let last = self.doc.page_count().saturating_sub(1);
@@ -817,17 +841,79 @@ impl App {
     fn warm(&mut self, job: ViewJob) -> Result<()> {
         let vp = self.viewport();
         let aspect = self.display_aspect(job.page)?;
-        let plan = plan_view(
-            aspect,
-            &vp,
-            job.fit,
-            job.cx,
-            job.cy,
-            self.cell_scaling(),
-            self.display_cap(),
-        );
-        let _ = self.encoded(job.page, &plan, false)?;
+        let plan = self.plan_at(aspect, &vp, job.fit, job.cx, job.cy);
+        if let Some(grid) = &plan.grid {
+            let view = self.view_tiles(job.page, grid, &plan, &plan.placement(&vp));
+            self.encode_tiles(job.page, grid, &view, false)?;
+        } else {
+            let _ = self.encoded(job.page, &plan, false)?;
+        }
         Ok(())
+    }
+
+    /// The tiles of `plan`'s view, with their cache keys.
+    fn view_tiles(&self, page: usize, grid: &TileGrid, plan: &ViewPlan, at: &Placement) -> Vec<(CacheKey, VisibleTile)> {
+        let trim = self.tiles.as_ref().is_some_and(TileLayer::trims);
+        let (col0, row0) = plan.pan.pos;
+        let key = |t: &VisibleTile| {
+            let r = grid.rect(t.tx, t.ty, trim);
+            CacheKey {
+                page,
+                render_w: grid.page_w,
+                win_x: r.x,
+                win_y: r.y,
+                win_w: r.w,
+                win_h: r.h,
+                theme: self.theme.discriminant(),
+                rotation: self.rotation.quarter_turns(),
+            }
+        };
+        grid.visible(col0, row0, at).into_iter().map(|t| (key(&t), t)).collect()
+    }
+
+    /// The pixels of those tiles in `view` that the terminal does not hold yet:
+    /// from the cache, or cut from the page render and encoded, in parallel.
+    fn encode_tiles(
+        &mut self,
+        page: usize,
+        grid: &TileGrid,
+        view: &[(CacheKey, VisibleTile)],
+        set_full: bool,
+    ) -> Result<Vec<(CacheKey, Rc<EncodedImage>)>> {
+        let Some(tiles) = &self.tiles else { return Ok(Vec::new()) };
+        let encode = tiles.encoder();
+        let mut ready = Vec::new();
+        let mut todo = Vec::new();
+        for (key, _) in view.iter().filter(|(k, _)| !tiles.is_resident(k)) {
+            match self.cache.get(*key) {
+                Some(enc) => ready.push((*key, enc)),
+                None => todo.push(*key),
+            }
+        }
+        if todo.is_empty() {
+            return Ok(ready);
+        }
+        let full = self.full_render(page, grid.page_w, grid.page_h, set_full)?;
+        let (full, theme) = (&*full, self.theme);
+        let encoded: Vec<Result<EncodedImage>> = std::thread::scope(|s| {
+            let jobs: Vec<_> = todo
+                .iter()
+                .map(|k| {
+                    s.spawn(move || {
+                        let mut tile = full.crop_extended(k.win_x, k.win_y, k.win_w, k.win_h);
+                        theme.apply(&mut tile.data);
+                        encode(&tile)
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|j| j.join().unwrap_or_else(|_| Err(anyhow::anyhow!("tile encoding panicked"))))
+                .collect()
+        });
+        for (key, enc) in todo.into_iter().zip(encoded) {
+            ready.push((key, self.cache.insert(key, enc?)));
+        }
+        Ok(ready)
     }
 
     /// Encoded crop for `(page, plan)`, via the cache. `set_full` retains the full
@@ -913,14 +999,12 @@ impl App {
 
         // Cell footprint comes from the plan (logical window), not the encoded
         // pixels — the image may be a downscaled bitmap scaled up to fill it.
-        let at = Placement {
-            col: vp.cols.saturating_sub(plan.foot_cols) / 2,
-            row: vp.rows.saturating_sub(plan.foot_rows) / 2,
-            cols: plan.foot_cols,
-            rows: plan.foot_rows,
-        };
+        let at = plan.placement(&vp);
 
         if self.force_clear {
+            if let Some(tiles) = &mut self.tiles {
+                tiles.hide(self.term.out())?;
+            }
             queue!(self.term.out(), Clear(ClearType::All))?;
             self.force_clear = false;
             self.last_area = None;
@@ -932,7 +1016,9 @@ impl App {
         // render fits the terminal, else the per-window crop-encode path. A failed
         // render (rare) shouldn't kill the viewer — show a message and let the
         // user page away or quit.
-        let emitted = if self.region_ok(&plan) {
+        let emitted = if let Some(grid) = plan.grid {
+            self.emit_tiles(&grid, &plan, &at)
+        } else if self.region_ok(&plan) {
             self.emit_region(&plan, &at)
         } else {
             // The crop replaces any resident full image; re-transmit on return.
@@ -964,6 +1050,17 @@ impl App {
         // Draw the new image first (kitty double-buffers, so no blank gap).
         let enc = self.encoded(self.page, plan, true)?;
         self.proto.draw(self.term.out(), &enc, at)
+    }
+
+    /// Tiled path: send the tiles that just came into view, then place them all.
+    fn emit_tiles(&mut self, grid: &TileGrid, plan: &ViewPlan, at: &Placement) -> Result<()> {
+        let view = self.view_tiles(self.page, grid, plan, at);
+        let fresh = self.encode_tiles(self.page, grid, &view, true)?;
+        let status_row = self.caps.size.rows.saturating_sub(1);
+        match &mut self.tiles {
+            Some(tiles) => tiles.draw(self.term.out(), grid, &view, &fresh, (0, status_row)),
+            None => Ok(()),
+        }
     }
 
     /// Region-panning path: keep the full render resident in the terminal and, for
@@ -1022,13 +1119,23 @@ impl App {
         Ok(())
     }
 
+    /// Take the page image off the screen to make room for text.
+    fn hide_image(&mut self) -> Result<()> {
+        if let Some(prev) = self.last_area.take() {
+            if let Some(tiles) = &mut self.tiles {
+                tiles.hide(self.term.out())?; // they stay resident for the way back
+            } else {
+                self.proto.clear(self.term.out(), &prev)?;
+                self.resident = None; // clearing the image invalidates the resident
+            }
+        }
+        Ok(())
+    }
+
     /// Show a centered message instead of a page (e.g. a render failure), keeping
     /// the viewer usable.
     fn render_message(&mut self, msg: &str) -> Result<()> {
-        if let Some(prev) = self.last_area.take() {
-            self.proto.clear(self.term.out(), &prev)?;
-            self.resident = None; // clearing the image invalidates the resident
-        }
+        self.hide_image()?;
         let s = self.caps.size;
         let hint = format!(
             "page {}/{}  ·  n/p change page · q quit",
@@ -1049,10 +1156,7 @@ impl App {
 
     fn render_bookmark_list(&mut self, selected: usize) -> Result<()> {
         // Remove the page image, then draw the overlay as plain text.
-        if let Some(prev) = self.last_area.take() {
-            self.proto.clear(self.term.out(), &prev)?;
-            self.resident = None;
-        }
+        self.hide_image()?;
         let cols = self.caps.size.cols as usize;
         let total = self.doc.page_count();
         let current = self.page;
@@ -1096,10 +1200,7 @@ impl App {
     }
 
     fn render_help(&mut self) -> Result<()> {
-        if let Some(prev) = self.last_area.take() {
-            self.proto.clear(self.term.out(), &prev)?;
-            self.resident = None;
-        }
+        self.hide_image()?;
         let cols = self.caps.size.cols as usize;
         let lines = [
             "folio — help",
@@ -1116,6 +1217,7 @@ impl App {
             "  i                        toggle Nord dark mode (off ↔ nord)",
             "  m                        toggle bookmark on this page",
             "  '  (or `)                bookmark list",
+            "  Ctrl+L                   redraw, sending the page again",
             "  ?                        this help",
             "  q / Esc                  quit (resumes here next time)",
             "",
@@ -1153,8 +1255,8 @@ impl App {
 
     fn draw_status(&mut self, plan: &ViewPlan) -> Result<()> {
         let s = self.caps.size;
-        let scroll = if plan.render_h > plan.win_h {
-            let pct = plan.win_y as f32 / (plan.render_h - plan.win_h) as f32 * 100.0;
+        let scroll = if plan.pan.max.1 > 0 {
+            let pct = plan.pan.pos.1 as f32 / plan.pan.max.1 as f32 * 100.0;
             format!("  y {pct:.0}%")
         } else {
             String::new()
@@ -1220,6 +1322,31 @@ struct ViewPlan {
     win_h: u32,
     foot_cols: u16,
     foot_rows: u16,
+    pan: Pan,
+    /// How the page is cut up, when it is shown as tiles.
+    grid: Option<TileGrid>,
+}
+
+impl ViewPlan {
+    /// Where the view goes on screen: centered.
+    fn placement(&self, vp: &Viewport) -> Placement {
+        Placement {
+            col: vp.cols.saturating_sub(self.foot_cols) / 2,
+            row: vp.rows.saturating_sub(self.foot_rows) / 2,
+            cols: self.foot_cols,
+            rows: self.foot_rows,
+        }
+    }
+}
+
+/// Where the view is on the page and how far it can move, as (x, y): in render
+/// pixels, or in cells for a tiled view.
+#[derive(Clone, Copy)]
+struct Pan {
+    pos: (u32, u32),
+    max: (u32, u32),
+    /// What one key press moves.
+    step: (u32, u32),
 }
 
 /// Logical zoom (multiplier on fit-page width) implied by a fit mode.
@@ -1247,10 +1374,7 @@ fn plan_view(
     cell_scaling: bool,
     max_display_pixels: Option<u64>,
 ) -> ViewPlan {
-    let aspect = aspect.max(0.01);
-    let fit_page_w = (vp.width_px as f32).min(vp.height_px as f32 * aspect);
-    let logical_w = (fit_page_w * logical_zoom(fit, vp, fit_page_w)).max(1.0);
-    let logical_h = (logical_w / aspect).max(1.0);
+    let (logical_w, logical_h) = logical_size(aspect, vp, fit);
 
     // Visible window in logical pixels.
     let lwin_w = (vp.width_px as f32).min(logical_w);
@@ -1300,7 +1424,47 @@ fn plan_view(
         win_h,
         foot_cols,
         foot_rows,
+        pan: Pan {
+            pos: (win_x, win_y),
+            max: (render_w - win_w, render_h - win_h),
+            step: ((vp.width_px / 6).max(1), (vp.height_px / 6).max(1)),
+        },
+        grid: None,
     }
+}
+
+/// Turn `plan` into a tiled one: same resolution and footprint, but cut into
+/// cell-aligned tiles and panned in whole cells.
+fn tiled_plan(mut plan: ViewPlan, aspect: f32, vp: &Viewport, fit: Fit, cx: f32, cy: f32) -> ViewPlan {
+    let (logical_w, logical_h) = logical_size(aspect, vp, fit);
+    let q = plan.render_w as f32 / logical_w;
+    // The step is in render pixels, so it covers more of the view the lower the
+    // resolution. Move the same distance here, in cells.
+    let step = |cells: u16| ((cells as f32 / 6.0 / q).round() as u16).clamp(1, cells.max(1));
+    let grid = TileGrid::new(
+        (logical_w, logical_h),
+        q,
+        (vp.cols, vp.rows),
+        (step(vp.cols), step(vp.rows)),
+        (vp.cell_w, vp.cell_h),
+        // `plan` is already within the limit; leave room to round up from there.
+        MAX_FULL_PIXELS + MAX_FULL_PIXELS / 4,
+    );
+    plan.foot_cols = grid.page_cols.min(vp.cols as u32) as u16;
+    plan.foot_rows = grid.page_rows.min(vp.rows as u32) as u16;
+    let max = (grid.page_cols - plan.foot_cols as u32, grid.page_rows - plan.foot_rows as u32);
+    let pos = |c: f32, max: u32| (c.clamp(0.0, 1.0) * max as f32).round() as u32;
+    plan.pan = Pan { pos: (pos(cx, max.0), pos(cy, max.1)), max, step: (grid.step_cols, grid.step_rows) };
+    plan.grid = Some(grid);
+    plan
+}
+
+/// Page size in pixels at full resolution for a fit mode.
+fn logical_size(aspect: f32, vp: &Viewport, fit: Fit) -> (f32, f32) {
+    let aspect = aspect.max(0.01);
+    let fit_page_w = (vp.width_px as f32).min(vp.height_px as f32 * aspect);
+    let logical_w = (fit_page_w * logical_zoom(fit, vp, fit_page_w)).max(1.0);
+    (logical_w, (logical_w / aspect).max(1.0))
 }
 
 fn div_ceil_u16(value: u32, cell: u16) -> u16 {
