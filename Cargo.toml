@@ -1,6 +1,6 @@
 [package]
 name = "folio"
-version = "0.6.6"
+version = "0.7.0"
 edition = "2024"
 description = "A terminal document viewer (PDF, Markdown, LaTeX, images) rendering pages via sixel/kitty graphics protocols"
 license = "MIT"
@@ -40,6 +40,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # a zero-cost direct dependency. Both Linux and macOS are Unix.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+# Models `ssh -C` in examples/panbench.rs. Already in the tree via png.
+flate2 = "1"
 
 # Optimize dependencies even in debug builds. Pure-Rust renderers (hayro/vello)
 # are compute-heavy and ~30-60x slower when unoptimized, which makes `cargo run`

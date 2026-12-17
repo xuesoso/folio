@@ -90,6 +90,7 @@ pub fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
+        let _ = io::stdout().write_all(&crate::render::tiles::panic_cleanup());
         let _ = io::stdout().write_all(MOUSE_OFF);
         let _ = io::stdout().execute(Show);
         let _ = io::stdout().execute(LeaveAlternateScreen);

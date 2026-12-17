@@ -13,7 +13,7 @@ use crate::render::EncodedImage;
 
 /// Identifies a cached render: a page at a zoom (render width), cropped to a
 /// visible window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CacheKey {
     pub page: usize,
     pub render_w: u32,

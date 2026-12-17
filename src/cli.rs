@@ -48,6 +48,7 @@ Navigation (once a document is open):
   + / -           zoom in / out           = / 0   fit-page    _  fit-width
   H / L           rotate ccw / cw (90°)   [ / ]   sharpness softer / sharper
   m               toggle bookmark         '       bookmark list
+  Ctrl+L          redraw, sending the page again
   q / Esc         quit (resumes here next time)";
 
 /// Which display protocol to use.
